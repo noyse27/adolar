@@ -290,7 +290,7 @@
   <button class="ctrl" id="btn-play" title="Play/Pause"><i class="ti ti-player-play"></i></button>
   <button class="ctrl" id="btn-next" title="Nächster Titel"><i class="ti ti-player-skip-forward"></i></button>
   <button class="ctrl" id="btn-bookmark" title="Zu Favoriten hinzufügen" style="display:none"><i class="ti ti-star"></i></button>
-  <button class="ctrl" id="btn-love" title="Bei Last.fm liken" style="display:none"><i class="ti ti-heart"></i></button>
+  <button class="ctrl" id="btn-love" title="Liken" style="display:none"><i class="ti ti-heart"></i></button>
   <button class="ctrl" id="btn-lyrics" title="Lyrics anzeigen" style="display:none"><i class="ti ti-microphone-2"></i></button>
   <div id="volume-wrap">
     <i class="ti ti-volume"></i>
@@ -377,6 +377,47 @@ let currentTrack  = null;
 let _scrobbled    = false;
 let _playCounted  = false;
 const lfm = { connected: false, lovedCache: new Map() };
+// Adolar Scrobbler is the alternative scrobble target (mutually exclusive with
+// Last.fm on the server). Radio must report now-playing, scrobbles and loves to
+// whichever of the two is connected.
+const asb = { connected: false };
+const scrobbleConnected = () => lfm.connected || asb.connected;
+
+function sendNowPlaying(track) {
+  if (!track || isJingle(track)) return;
+  const post = (path, body) => fetch(`${API}${path}`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(body),
+  }).catch(() => {});
+  if (lfm.connected) {
+    post("/api/lastfm/nowplaying", { artist: track.artist, title: track.title, duration: track.duration });
+  }
+  if (asb.connected) {
+    post("/api/adolar-scrobbler/nowplaying", {
+      artist: track.artist, title: track.title, album: track.album,
+      duration: track.duration, year: track.year,
+    });
+  }
+}
+
+function sendScrobble(track) {
+  if (!track || isJingle(track)) return;
+  const post = (path, body) => fetch(`${API}${path}`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(body),
+  }).catch(() => {});
+  if (lfm.connected) {
+    post("/api/lastfm/scrobble", { artist: track.artist, title: track.title });
+  }
+  if (asb.connected) {
+    post("/api/adolar-scrobbler/scrobble", {
+      artist: track.artist, title: track.title, album: track.album,
+      duration: track.duration, year: track.year,
+    });
+  }
+}
 let lyricsData = null;
 let lyricsRequestGeneration = 0;
 
@@ -572,13 +613,9 @@ async function radioNext(fromCrossfade = false) {
     _playCounted = false;
     updateUI(track);
     startA4UTrack(track);
-    if (lfm.connected) {
+    if (scrobbleConnected()) {
       lfmCheckLoved(track).then(loved => setLoved(loved));
-      fetch(`${API}/api/lastfm/nowplaying`, {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ artist: track.artist, title: track.title }),
-      }).catch(() => {});
+      sendNowPlaying(track);
     }
   } else {
     playTrack(track);
@@ -607,13 +644,9 @@ function playTrack(track, rememberCurrent = true, reason = "track_change") {
   audio.play().catch(() => {});
   startA4UTrack(track);
 
-  if (lfm.connected) {
+  if (scrobbleConnected()) {
     lfmCheckLoved(track).then(loved => setLoved(loved));
-    fetch(`${API}/api/lastfm/nowplaying`, {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ artist: track.artist, title: track.title, duration: track.duration }),
-    }).catch(() => {});
+    sendNowPlaying(track);
   }
 }
 
@@ -869,13 +902,7 @@ function onTimeUpdate(e) {
 
   if (!_scrobbled && cur / dur >= 0.5) {
     _scrobbled = true;
-    if (lfm.connected && currentTrack) {
-      fetch(`${API}/api/lastfm/scrobble`, {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ artist: currentTrack.artist, title: currentTrack.title }),
-      }).catch(() => {});
-    }
+    if (scrobbleConnected() && currentTrack) sendScrobble(currentTrack);
   }
 
   if (!_playCounted && cur / dur >= 0.9) {
@@ -990,7 +1017,7 @@ document.getElementById("btn-bookmark").onclick = async () => {
     const result = await response.json();
     if (favorite) _bookmarkedIds.add(Number(currentTrack.id));
     else _bookmarkedIds.delete(Number(currentTrack.id));
-    if (favorite && result.lastfm_synced) {
+    if (favorite && (result.lastfm_synced || result.adolar_scrobbler_synced)) {
       lfm.lovedCache.set(`${currentTrack.artist}||${currentTrack.title}`, true);
       setLoved(true);
     }
@@ -1018,18 +1045,24 @@ function updateBookmarkBtn(track) {
 // ── Last.fm ───────────────────────────────────────────────
 async function lfmInit() {
   lfm.connected = false;
+  asb.connected = false;
   document.getElementById("btn-love").style.display = "none";
   if (!_radioUser) return;
-  try {
-    const res  = await fetch(`${API}/api/lastfm/status`);
-    const data = await res.json();
-    lfm.connected = data.connected;
-    document.getElementById("btn-love").style.display = lfm.connected ? "" : "none";
-  } catch { lfm.connected = false; }
+  const status = async path => {
+    try {
+      const res = await fetch(`${API}${path}`);
+      return Boolean((await res.json()).connected);
+    } catch { return false; }
+  };
+  [lfm.connected, asb.connected] = await Promise.all([
+    status("/api/lastfm/status"),
+    status("/api/adolar-scrobbler/status"),
+  ]);
+  document.getElementById("btn-love").style.display = scrobbleConnected() ? "" : "none";
 }
 
 async function lfmCheckLoved(track) {
-  if (!lfm.connected || !track || isJingle(track)) return false;
+  if (!scrobbleConnected() || !track || isJingle(track)) return false;
   const key = `${track.artist}||${track.title}`;
   if (lfm.lovedCache.has(key)) return lfm.lovedCache.get(key);
   // Radio responses carry the same cached Last.fm state as library searches.
@@ -1039,6 +1072,8 @@ async function lfmCheckLoved(track) {
     lfm.lovedCache.set(key, true);
     return true;
   }
+  // Adolar Scrobbler has no live lookup; its loved state arrives via track.loved.
+  if (!lfm.connected) return false;
   try {
     const p = new URLSearchParams({ artist: track.artist || "", title: track.title || "" });
     const res = await fetch(`${API}/api/lastfm/loved?${p}`);
@@ -1051,7 +1086,8 @@ async function lfmCheckLoved(track) {
 function setLoved(loved) {
   const btn = document.getElementById("btn-love");
   btn.classList.toggle("loved", loved);
-  btn.title = loved ? "Nicht mehr mögen (Last.fm)" : "Bei Last.fm liken";
+  const target = asb.connected ? "Adolar Scrobbler" : "Last.fm";
+  btn.title = loved ? `Nicht mehr mögen (${target})` : `Bei ${target} liken`;
   btn.innerHTML = loved ? `<i class="ti ti-heart-filled"></i>` : `<i class="ti ti-heart"></i>`;
   if (currentTrack) {
     lfm.lovedCache.set(`${currentTrack.artist}||${currentTrack.title}`, loved);
@@ -1059,15 +1095,18 @@ function setLoved(loved) {
 }
 
 document.getElementById("btn-love").onclick = async () => {
-  if (!lfm.connected || !currentTrack || isJingle(currentTrack)) return;
+  if (!scrobbleConnected() || !currentTrack || isJingle(currentTrack)) return;
   const key = `${currentTrack.artist}||${currentTrack.title}`;
   const isLoved = lfm.lovedCache.get(key) || false;
+  const loveBody = JSON.stringify({ artist: currentTrack.artist, title: currentTrack.title, action: isLoved ? "unlove" : "love" });
+  const loveRequest = path => fetch(`${API}${path}`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: loveBody,
+  });
   try {
-    await fetch(`${API}/api/lastfm/love`, {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ artist: currentTrack.artist, title: currentTrack.title, action: isLoved ? "unlove" : "love" }),
-    });
+    if (lfm.connected) await loveRequest("/api/lastfm/love");
+    if (asb.connected) await loveRequest("/api/adolar-scrobbler/love");
     setLoved(!isLoved);
   } catch {}
 };
