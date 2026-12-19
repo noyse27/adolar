@@ -83,6 +83,13 @@ class SettingsUiTests(unittest.TestCase):
         self.assertIn("const refill = refillRadioQueue();", radio_next)
         self.assertIn("if (!radio.queue.length) await refill;", radio_next)
 
+    def test_radio_companion_scrobbles_to_adolar_scrobbler_too(self):
+        # The Windows companion only loads /radio; it must report to the
+        # Adolar Scrobbler, not just Last.fm.
+        for endpoint in ("status", "nowplaying", "scrobble", "love"):
+            self.assertIn(f"/api/adolar-scrobbler/{endpoint}", self.radio_html)
+        self.assertIn("const scrobbleConnected = () => lfm.connected || asb.connected;", self.radio_html)
+
     def test_both_audio_slots_receive_guarded_player_events(self):
         self.assertIn("for (const [slot, name] of [[audioA, \"A\"], [audioB, \"B\"]])", self.javascript)
         self.assertIn("if (event.currentTarget !== audio) return;", self.javascript)
